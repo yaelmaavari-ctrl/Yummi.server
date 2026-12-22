@@ -202,38 +202,6 @@ async function setStatus(id: string, status: IngredientStatus): Promise<PublicIn
   return toPublicIngredient(ingredient);
 }
 
-async function reportShortage(
-  id: string,
-  reporterId: string,
-  message?: string
-): Promise<PublicIngredient> {
-  const ingredient = await getExistingById(id);
-  const admins = await User.find({ roles: UserRole.ADMIN, isActive: true });
-
-  const notificationMessage =
-    message?.trim() ||
-    `Kitchen reported that "${ingredient.name}" is missing or running low. Please restock or reorder.`;
-
-  await Promise.all(
-    admins.map((admin) =>
-      notificationService.create({
-        recipientId: admin._id.toString(),
-        type: 'KITCHEN_ISSUE_REPORTED',
-        message: notificationMessage,
-      })
-    )
-  );
-
-  emitEvent(SocketEvents.KITCHEN_ISSUE_REPORTED, {
-    ingredientId: ingredient._id.toString(),
-    name: ingredient.name,
-    message: notificationMessage,
-    reportedBy: reporterId,
-  });
-
-  return toPublicIngredient(ingredient);
-}
-
 async function remove(id: string): Promise<PublicIngredient> {
   const ingredient = await getExistingById(id);
 
@@ -310,6 +278,5 @@ export const ingredientService = {
   setStatus,
   reportShortage,
   remove,
-  reportShortage,
   replenish,
 };

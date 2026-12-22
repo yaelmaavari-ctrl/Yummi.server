@@ -9,7 +9,6 @@ import {
   setStatusSchema,
   reportShortageSchema,
   ingredientIdParamSchema,
-  reportShortageSchema,
   replenishSchema,
 } from '../validations/ingredient.validation';
 import { UserRole } from '../types';

@@ -23,6 +23,8 @@ function optional(key: string, fallback: string): string {
   return value === undefined || value === '' ? fallback : value;
 }
 
+const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
+
 export const env = {
   nodeEnv: optional('NODE_ENV', 'development'),
   port: parseInt(optional('PORT', '5000'), 10),
@@ -33,32 +35,36 @@ export const env = {
   },
   clientUrl: optional('CLIENT_URL', 'http://localhost:4200'),
   /**
-   * AI agent configuration. The API key is intentionally optional so the
-   * server boots without it; the agent endpoint returns 503 when unset.
-   *
-   * Uses the OpenAI SDK with an optional custom base URL so Groq, Ollama, and
-   * other OpenAI-compatible providers work without code changes.
+   * AI agent configuration (Google Gemini via the official @google/genai SDK).
+   * The API key is intentionally optional so the server boots without it;
+   * the agent endpoint returns 503 when unset.
    */
   ai: {
-    apiKey: process.env['OPENAI_API_KEY'] ?? '',
-    baseUrl: resolveAiBaseUrl(process.env['OPENAI_API_KEY'] ?? ''),
-    // llama-3.1-8b-instant is fast and reliable for tool-calling on Groq free tier.
-    model: optional('OPENAI_MODEL', 'llama-3.1-8b-instant'),
+    apiKey: (process.env['GEMINI_API_KEY'] ?? '').trim(),
+    model: resolveGeminiModel(),
     // Hard cap on tool-calling rounds per request to bound cost and prevent loops.
     maxToolRounds: parseInt(optional('AGENT_MAX_TOOL_ROUNDS', '3'), 10),
+    // Per-request provider timeout (ms) so a hung call cannot stall the chat.
+    timeoutMs: parseInt(optional('GEMINI_TIMEOUT_MS', '30000'), 10),
   },
 };
 
-/** Groq keys start with `gsk_`; Ollama accepts any non-empty placeholder. */
-function resolveAiBaseUrl(apiKey: string): string | undefined {
-  const explicit = process.env['OPENAI_BASE_URL'];
-  if (explicit !== undefined && explicit !== '') {
-    return explicit;
+/**
+ * Reads GEMINI_MODEL, rejecting names the Gemini API cannot serve (e.g. a
+ * leftover OpenAI model such as `gpt-4o-mini`, which makes every chat 404 →
+ * 502). Falls back to the default with a startup warning instead.
+ */
+function resolveGeminiModel(): string {
+  const configured = optional('GEMINI_MODEL', DEFAULT_GEMINI_MODEL)
+    .trim()
+    .replace(/^models\//, '');
+  if (/^(gemini|gemma)-[a-z0-9.-]+$/i.test(configured)) {
+    return configured;
   }
-  if (apiKey.startsWith('gsk_')) {
-    return 'https://api.groq.com/openai/v1';
-  }
-  return undefined;
+  console.warn(
+    `[env] GEMINI_MODEL="${configured}" is not a Gemini model; using "${DEFAULT_GEMINI_MODEL}".`
+  );
+  return DEFAULT_GEMINI_MODEL;
 }
 
 export const isProduction = env.nodeEnv === 'production';

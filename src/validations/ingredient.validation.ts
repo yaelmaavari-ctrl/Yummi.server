@@ -21,10 +21,6 @@ export const setStatusSchema = Joi.object({
     .required(),
 });
 
-export const reportShortageSchema = Joi.object({
-  message: Joi.string().trim().min(3).max(500).optional(),
-});
-
 export const ingredientIdParamSchema = Joi.object({
   id: objectId.required(),
 });

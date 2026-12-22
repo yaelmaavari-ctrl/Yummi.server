@@ -1,0 +1,12 @@
+{
+  // Type-checking for tests only. Vitest runs tests as ES modules with
+  // bundler-style resolution, unlike the CommonJS server build.
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    "module": "preserve",
+    "moduleResolution": "bundler",
+    "rootDir": "..",
+    "noEmit": true
+  },
+  "include": ["../src/**/*.ts", "./**/*.ts"]
+}

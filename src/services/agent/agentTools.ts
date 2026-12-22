@@ -1,6 +1,5 @@
 import Joi from 'joi';
 import { Types } from 'mongoose';
-import type { ChatCompletionTool } from 'openai/resources/chat/completions';
 import { Product, IProduct } from '../../models/product.model';
 import { Ingredient } from '../../models/ingredient.model';
 import { ICart } from '../../models/cart.model';
@@ -11,7 +10,7 @@ import { businessHoursService } from '../businessHours.service';
 import { statsService } from '../stats.service';
 import { orderService } from '../order.service';
 import { cartService } from '../cart.service';
-import { OrderStatus, OrderType, UserRole } from '../../types';
+import { IngredientStatus, OrderStatus, OrderType, UserRole } from '../../types';
 import { ApiError } from '../../utils/ApiError';
 
 /**
@@ -39,9 +38,22 @@ export interface ToolContext {
   activeRole: UserRole;
 }
 
+/**
+ * Provider-neutral function definition exposed to the model. `parameters` is
+ * plain JSON Schema; the agent service converts it to the provider's format.
+ */
+export interface AgentToolDefinition {
+  type: 'function';
+  function: {
+    name: string;
+    description: string;
+    parameters: Record<string, unknown>;
+  };
+}
+
 interface AgentTool {
-  /** OpenAI function-calling definition exposed to the model. */
-  definition: ChatCompletionTool;
+  /** Function-calling definition exposed to the model. */
+  definition: AgentToolDefinition;
   /** Joi schema validating the model-supplied arguments. */
   argsSchema: Joi.ObjectSchema;
   /** Roles allowed to invoke this tool; `undefined` means any authenticated role. */
@@ -130,23 +142,38 @@ interface PopulatedCartExtra {
 }
 
 /**
+ * Filter for orderable products. Requiring a non-empty string `name` keeps
+ * malformed catalog documents (e.g. a product saved without a name) from
+ * reaching the menu or crashing name matching.
+ */
+const ORDERABLE_PRODUCT_FILTER = {
+  isDeleted: false,
+  isAvailable: true,
+  name: { $type: 'string' as const, $ne: '' },
+};
+
+/** Lower-cases and collapses whitespace so "  margherita   PIZZA " equals "Margherita Pizza". */
+function normalizeName(value: string): string {
+  return value.trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+/**
  * Resolves a single AVAILABLE product from a (partial) name.
  * Supports Hebrew plural forms and multi-word partial matches.
+ * Throws (with guidance for the model) when nothing or several products match,
+ * so the assistant asks the user instead of guessing.
  */
 async function resolveProduct(rawName: string): Promise<IProduct> {
-  const name = rawName.trim();
-  const allAvailable = await Product.find({
-    isDeleted: false,
-    isAvailable: true,
-  })
-    .sort({ name: 1 })
-    .limit(MENU_MAX_PRODUCTS);
+  const name = normalizeName(rawName);
+  const allAvailable = (
+    await Product.find(ORDERABLE_PRODUCT_FILTER).sort({ name: 1 }).limit(MENU_MAX_PRODUCTS)
+  ).filter((p) => typeof p.name === 'string' && p.name.trim() !== '');
 
   if (allAvailable.length === 0) {
     throw ApiError.notFound('No products are currently available');
   }
 
-  const exact = allAvailable.find((p) => p.name.toLowerCase() === name.toLowerCase());
+  const exact = allAvailable.find((p) => normalizeName(p.name) === name);
   if (exact) {
     return exact;
   }
@@ -154,18 +181,21 @@ async function resolveProduct(rawName: string): Promise<IProduct> {
   const matches = allAvailable.filter((p) => productMatchesQuery(p.name, name));
   if (matches.length === 0) {
     const available = allAvailable
-      .slice(0, 15)
+      .slice(0, 30)
       .map((p) => p.name)
       .join(', ');
     throw ApiError.notFound(
-      `No available product matches "${name}". Available products include: ${available}. ` +
-        'Use the exact product name from this list.'
+      `No available product matches "${rawName.trim()}". Available products: ${available}. ` +
+        'If one of these is clearly what the user asked for, retry with its exact name. ' +
+        'Otherwise tell the user it is not on the menu and suggest alternatives; ' +
+        'do not add a different product without asking.'
     );
   }
   if (matches.length > 1) {
     const names = matches.map((p) => p.name).join(', ');
     throw ApiError.badRequest(
-      `"${name}" matches several products: ${names}. Ask the user which one they want.`
+      `"${rawName.trim()}" matches several products: ${names}. ` +
+        'Do not choose one yourself: ask the user which one they want.'
     );
   }
 
@@ -184,16 +214,20 @@ async function resolveExtras(product: IProduct, names: string[]): Promise<string
     throw ApiError.badRequest(`"${product.name}" does not support add-ons`);
   }
 
-  const allowed = await Ingredient.find({ _id: { $in: product.allowedExtras } });
-  const byName = new Map(allowed.map((ing) => [ing.name.toLowerCase(), ing._id.toString()]));
+  const allowed = (await Ingredient.find({ _id: { $in: product.allowedExtras } })).filter(
+    (ing) => typeof ing.name === 'string' && ing.name.trim() !== ''
+  );
+  const byName = new Map(allowed.map((ing) => [normalizeName(ing.name), ing._id.toString()]));
 
   const ids: string[] = [];
   for (const raw of names) {
-    const id = byName.get(raw.trim().toLowerCase());
+    const id = byName.get(normalizeName(raw));
     if (!id) {
       const options = allowed.map((i) => i.name).join(', ') || 'none';
       throw ApiError.badRequest(
-        `Add-on "${raw}" is not available for "${product.name}". Allowed add-ons: ${options}`
+        `Add-on "${raw}" is not available for "${product.name}". Allowed add-ons: ${options}. ` +
+          'Retry with the exact add-on name if one clearly matches; otherwise ask the user ' +
+          'whether to add the product without it.'
       );
     }
     ids.push(id);
@@ -264,8 +298,9 @@ const getMenu: AgentTool = {
     function: {
       name: 'getMenu',
       description:
-        'Get the current food menu: active categories and their available products with prices. ' +
-        'Use this to answer questions about what can be ordered, prices, and categories.',
+        'Get the current food menu: active categories and their available products with prices ' +
+        'and the add-ons (extras) each product allows. Use this to answer questions about what ' +
+        'can be ordered, and to find the exact product and add-on names before addToCart.',
       parameters: {
         type: 'object',
         properties: {
@@ -283,10 +318,19 @@ const getMenu: AgentTool = {
   }),
   async execute(args) {
     const categories = await categoryService.list();
-    const products = await Product.find({ isDeleted: false, isAvailable: true })
-      .select('name price categories')
+    const products = await Product.find(ORDERABLE_PRODUCT_FILTER)
+      .select('name price categories allowedExtras')
       .limit(MENU_MAX_PRODUCTS)
       .sort({ name: 1 });
+
+    // Names of the add-ons that can currently be selected, so the model can map
+    // the user's words (e.g. "זיתים שחורים") to the exact add-on name.
+    const extraIds = [...new Set(products.flatMap((p) => p.allowedExtras.map(String)))];
+    const availableExtras =
+      extraIds.length > 0
+        ? await Ingredient.find({ _id: { $in: extraIds }, status: IngredientStatus.AVAILABLE })
+        : [];
+    const extraNameById = new Map(availableExtras.map((ing) => [ing._id.toString(), ing.name]));
 
     const categoryNameFilter = (args['categoryName'] as string | undefined)?.toLowerCase();
     const filteredCategories = categoryNameFilter
@@ -302,10 +346,12 @@ const getMenu: AgentTool = {
             ? p.categories.some((id) => allowedCategoryIds.has(id.toString()))
             : true
         )
-        .map((p) => ({
-          name: p.name,
-          price: p.price,
-        })),
+        .map((p) => {
+          const extras = p.allowedExtras
+            .map((id) => extraNameById.get(id.toString()))
+            .filter((n): n is string => Boolean(n));
+          return { name: p.name, price: p.price, ...(extras.length > 0 ? { extras } : {}) };
+        }),
     };
   },
 };
@@ -446,9 +492,10 @@ const addToCart: AgentTool = {
     function: {
       name: 'addToCart',
       description:
-        "Add a product to the customer's cart. You MUST call getMenu first and use the EXACT " +
-        'product name returned by getMenu (do not translate or guess the name). ' +
-        'Optionally include add-on names and a quantity.',
+        "Add a product to the customer's cart. Call getMenu first and pass the EXACT product " +
+        "name it returned (map the user's words, e.g. Hebrew, to that name). Only call this " +
+        'when exactly one menu product fits the request; if the product is missing or several ' +
+        'products fit, ask the user instead. Call once per product; the cart merges repeats.',
       parameters: {
         type: 'object',
         properties: {
@@ -463,7 +510,8 @@ const addToCart: AgentTool = {
           extras: {
             type: 'array',
             items: { type: 'string' },
-            description: 'Optional add-on names, which must be allowed for the product.',
+            description:
+              'Optional add-on names, exactly as listed in the product\'s "extras" in getMenu.',
           },
         },
         required: ['productName'],
@@ -479,7 +527,8 @@ const addToCart: AgentTool = {
   allowedRoles: [UserRole.CUSTOMER],
   async execute(args, ctx) {
     const product = await resolveProduct(args['productName'] as string);
-    const extraIds = await resolveExtras(product, (args['extras'] as string[]) ?? []);
+    const extraNames = (args['extras'] as string[]) ?? [];
+    const extraIds = await resolveExtras(product, extraNames);
     const quantity = (args['quantity'] as number | undefined) ?? 1;
 
     const cart = await cartService.addItem(ctx.userId, {
@@ -488,7 +537,7 @@ const addToCart: AgentTool = {
       selectedExtras: extraIds,
     });
 
-    return { added: product.name, quantity, cart: summarizeCart(cart) };
+    return { added: product.name, quantity, extras: extraNames, cart: summarizeCart(cart) };
   },
 };
 
@@ -949,11 +998,11 @@ const TOOLS: Record<string, AgentTool> = {
 };
 
 /**
- * OpenAI tool definitions the model is allowed to see for a given role.
+ * Tool definitions the model is allowed to see for a given role.
  * Role-restricted tools are hidden from users who cannot use them, so the
  * model never even attempts an unauthorized call.
  */
-export function getToolDefinitions(role: UserRole): ChatCompletionTool[] {
+export function getToolDefinitions(role: UserRole): AgentToolDefinition[] {
   return Object.values(TOOLS)
     .filter((tool) => !tool.allowedRoles || tool.allowedRoles.includes(role))
     .map((tool) => tool.definition);
